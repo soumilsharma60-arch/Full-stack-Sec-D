@@ -1,0 +1,327 @@
+
+import os
+import uuid
+from flask import Flask, request, jsonify, render_template_string, send_from_directory
+from werkzeug.exceptions import RequestEntityTooLarge
+
+app = Flask(__name__)
+
+# Configuration
+UPLOAD_FOLDER = "uploads"
+MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
+
+app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+# Allowed magic byte signatures
+MAGIC_BYTES = {
+    "image/jpeg": [
+        (b"\xff\xd8\xff", 0)
+    ],
+    "image/png": [
+        (b"\x89PNG\r\n\x1a\n", 0)
+    ],
+    "image/webp": [
+        (b"RIFF", 0)
+    ]
+}
+
+EXTENSIONS = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp"
+}
+
+
+# Detect actual file type using magic bytes
+def detect_file_type(file_path):
+
+    with open(file_path, "rb") as file:
+        header = file.read(12)
+
+    # JPEG validation
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+
+    # PNG validation
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+
+    # WebP validation
+    if (
+        len(header) >= 12
+        and header[:4] == b"RIFF"
+        and header[8:12] == b"WEBP"
+    ):
+        return "image/webp"
+
+    return None
+
+
+# Home page
+@app.route("/")
+def home():
+
+    return render_template_string("""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Secure Image Upload</title>
+
+        <style>
+            body {
+                font-family: Arial;
+                background: #f1f5f9;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                min-height: 100vh;
+                margin: 0;
+            }
+
+            .container {
+                background: white;
+                padding: 35px;
+                width: 350px;
+                border-radius: 12px;
+                text-align: center;
+                box-shadow: 0 5px 20px #0001;
+            }
+
+            input {
+                margin: 20px 0;
+                width: 100%;
+            }
+
+            button {
+                background: #2563eb;
+                color: white;
+                border: none;
+                padding: 12px;
+                width: 100%;
+                border-radius: 6px;
+                cursor: pointer;
+            }
+
+            #result {
+                margin-top: 20px;
+                overflow-wrap: anywhere;
+            }
+
+            img {
+                max-width: 100%;
+                margin-top: 15px;
+            }
+        </style>
+    </head>
+
+    <body>
+
+    <div class="container">
+
+        <h2>Secure Image Upload</h2>
+
+        <p>JPEG, PNG and WebP only</p>
+        <p>Maximum size: 5 MB</p>
+
+        <form id="uploadForm">
+
+            <input
+                type="file"
+                name="image"
+                id="image"
+                accept="image/jpeg,image/png,image/webp"
+                required
+            >
+
+            <button type="submit">Upload Image</button>
+
+        </form>
+
+        <div id="result"></div>
+
+    </div>
+
+    <script>
+        document.getElementById("uploadForm")
+        .addEventListener("submit", async function(e) {
+
+            e.preventDefault();
+
+            const file = document.getElementById("image").files[0];
+            const result = document.getElementById("result");
+
+            if (!file) return;
+
+            const formData = new FormData();
+            formData.append("image", file);
+
+            result.textContent = "Uploading...";
+
+            try {
+                const response = await fetch("/upload", {
+                    method: "POST",
+                    body: formData
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.message);
+                }
+
+                result.innerHTML = `
+                    <h3>Upload Successful!</h3>
+                    <p>Filename: ${data.filename}</p>
+                    <p>Type: ${data.detected_type}</p>
+                    <p>Size: ${data.size} bytes</p>
+                    <img src="${data.image_url}" alt="Uploaded image">
+                `;
+
+            } catch (error) {
+                result.textContent = error.message;
+            }
+        });
+    </script>
+
+    </body>
+    </html>
+    """)
+
+
+# Image upload endpoint
+@app.route("/upload", methods=["POST"])
+def upload_image():
+
+    if "image" not in request.files:
+        return jsonify({
+            "success": False,
+            "message": "No image provided"
+        }), 400
+
+    image = request.files["image"]
+
+    if not image.filename:
+        return jsonify({
+            "success": False,
+            "message": "No file selected"
+        }), 400
+
+    # Generate unique temporary filename
+    temp_filename = f".{uuid.uuid4().hex}.tmp"
+    temp_path = os.path.join(UPLOAD_FOLDER, temp_filename)
+
+    try:
+        # Stream file directly to disk in chunks
+        total_size = 0
+
+        with open(temp_path, "xb") as output:
+
+            while True:
+
+                chunk = image.stream.read(64 * 1024)
+
+                if not chunk:
+                    break
+
+                total_size += len(chunk)
+
+                # Enforce file size limit
+                if total_size > MAX_FILE_SIZE:
+                    raise ValueError("File exceeds 5 MB limit")
+
+                output.write(chunk)
+
+        if total_size == 0:
+            raise ValueError("Empty file is not allowed")
+
+        # Validate actual file type using magic bytes
+        detected_type = detect_file_type(temp_path)
+
+        if detected_type not in EXTENSIONS:
+            raise ValueError(
+                "Invalid image type. Only JPEG, PNG and WebP are allowed."
+            )
+
+        # Generate filename using detected extension
+        final_filename = (
+            uuid.uuid4().hex + EXTENSIONS[detected_type]
+        )
+
+        final_path = os.path.join(
+            UPLOAD_FOLDER,
+            final_filename
+        )
+
+        # Move validated file to permanent location
+        os.replace(temp_path, final_path)
+
+        return jsonify({
+            "success": True,
+            "message": "Image uploaded successfully",
+            "filename": final_filename,
+            "detected_type": detected_type,
+            "size": total_size,
+            "image_url": f"/images/{final_filename}"
+        }), 201
+
+    except ValueError as error:
+
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        return jsonify({
+            "success": False,
+            "message": str(error)
+        }), 400
+
+    except Exception as error:
+
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        app.logger.exception("Upload failed")
+
+        return jsonify({
+            "success": False,
+            "message": "Image upload failed"
+        }), 500
+
+
+# Serve uploaded images
+@app.route("/images/<filename>")
+def get_image(filename):
+
+    return send_from_directory(
+        UPLOAD_FOLDER,
+        filename,
+        as_attachment=False
+    )
+
+
+# Handle Flask request size limit
+@app.errorhandler(RequestEntityTooLarge)
+def handle_large_file(error):
+
+    return jsonify({
+        "success": False,
+        "message": "File exceeds 5 MB limit"
+    }), 413
+
+
+# Start server
+if __name__ == "__main__":
+
+    print("================================")
+    print("Secure Image Upload Server")
+    print("URL: http://127.0.0.1:5000")
+    print("Maximum size: 5 MB")
+    print("Allowed: JPEG, PNG, WebP")
+    print("================================")
+
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=False
+    )
